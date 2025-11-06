@@ -5,140 +5,341 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math/rand"
 	"os"
 	"sync"
 	"time"
 )
 
-type Parser struct {
+// Core domain model
+type Message struct {
+	message   string
+	timestamp time.Time
 }
 
-func NewParser() *Parser {
-	return &Parser{}
+func newMessage(msg string, ts time.Time) Message {
+	return Message{message: msg, timestamp: ts}
 }
 
-func (p *Parser) getContent(ctx context.Context, fileName string) (<-chan string, <-chan error) {
-	errChan := make(chan error)
+func (m Message) format() string {
+	return fmt.Sprintf("[%s]: %s", m.timestamp.Format(time.DateTime), m.message)
+}
 
-	resChan := make(chan string, 3)
+// Reader interface abstracts line-by-line reading
+type Reader interface {
+	readLines(ctx context.Context) (<-chan string, <-chan error)
+}
+
+// Decoder interface abstracts parsing logic
+type Decoder interface {
+	decode(line string) (Message, error)
+}
+
+// Processor interface abstracts processing logic (delays, transformations)
+type Processor interface {
+	process(ctx context.Context, msg Message) (string, error)
+}
+
+// Writer interface abstracts output operations
+type Writer interface {
+	writeLines(ctx context.Context, lines <-chan string) <-chan error
+}
+
+// Coordinator interface orchestrates the pipeline
+type Coordinator interface {
+	coordinate(ctx context.Context, cancel context.CancelFunc) error
+}
+
+// FileReader implements Reader for file-based input
+type fileReader struct {
+	filePath string
+}
+
+func newFileReader(path string) Reader {
+	return &fileReader{filePath: path}
+}
+
+func (fr *fileReader) readLines(ctx context.Context) (<-chan string, <-chan error) {
+	lineChan := make(chan string)
+	errChan := make(chan error, 1)
 
 	go func() {
-		file, err := os.Open(fileName)
+		defer close(lineChan)
+		defer close(errChan)
+
+		file, err := os.Open(fr.filePath)
 		if err != nil {
-			errChan <- err
+			errChan <- fmt.Errorf("failed to open file %s: %w", fr.filePath, err)
+			return
 		}
 		defer file.Close()
 
-		reader := bufio.NewReader(file)
-		for {
+		scanner := bufio.NewScanner(file)
+		for scanner.Scan() {
 			select {
-			case <-ctx.Done(): // if cancel() execute
+			case <-ctx.Done():
 				return
-			default:
-				line, err := reader.ReadString('\n')
-
-				if err == io.EOF {
-					close(resChan)
-					return
-				} else if err != nil {
-					errChan <- err
-					continue
-				}
-				type Message struct {
-					Message   string
-					Timestamp time.Time
-				}
-				var message Message
-				err = json.Unmarshal([]byte(line), &message)
-				if err != nil {
-					errChan <- err
-					continue
-				}
-				timeToSleep := rand.Intn(5) * int(time.Second)
-				time.Sleep(time.Duration(timeToSleep))
-				resChan <- "[" + message.Timestamp.Format(time.DateTime) + "]: " + message.Message
+			case lineChan <- scanner.Text():
 			}
+		}
 
+		if err := scanner.Err(); err != nil {
+			errChan <- fmt.Errorf("error reading file %s: %w", fr.filePath, err)
 		}
 	}()
 
-	return resChan, errChan
+	return lineChan, errChan
 }
 
-func (p *Parser) saveContent(ctx context.Context, contentChan <-chan string, fileName string) <-chan error {
-	errChan := make(chan error)
+// JSONDecoder implements Decoder for JSON messages
+type jsonDecoder struct{}
+
+func newJSONDecoder() Decoder {
+	return &jsonDecoder{}
+}
+
+// using embedded struct inside decode to use json.Marshal
+// this way Message remain immutable and 
+// we can change impementation of parser if json format changes in the future 
+func (jd *jsonDecoder) decode(line string) (Message, error) {
+	var raw struct {
+		Message   string    `json:"message"`
+		Timestamp time.Time `json:"timestamp"`
+	}
+
+	if err := json.Unmarshal([]byte(line), &raw); err != nil {
+		return Message{}, fmt.Errorf("failed to decode JSON: %w", err)
+	}
+
+	return newMessage(raw.Message, raw.Timestamp), nil
+}
+
+// DelayProcessor implements Processor with random delays
+type delayProcessor struct {
+	maxDelay time.Duration
+	rng      *rand.Rand
+	mu       sync.Mutex
+}
+
+func newDelayProcessor(maxDelay time.Duration) Processor {
+	return &delayProcessor{
+		maxDelay: maxDelay,
+		rng:      rand.New(rand.NewSource(time.Now().UnixNano())),
+	}
+}
+
+func (dp *delayProcessor) process(ctx context.Context, msg Message) (string, error) {
+	dp.mu.Lock()
+	delay := time.Duration(dp.rng.Intn(int(dp.maxDelay.Seconds())+1)) * time.Second
+	dp.mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-time.After(delay):
+		return msg.format(), nil
+	}
+}
+
+// MultiWriter implements Writer that writes to both console and file
+type multiWriter struct {
+	filePath string
+}
+
+func newMultiWriter(path string) Writer {
+	return &multiWriter{filePath: path}
+}
+
+func (mw *multiWriter) writeLines(ctx context.Context, lines <-chan string) <-chan error {
+	errChan := make(chan error, 1)
+
 	go func() {
-		file, err := os.Create(fileName)
+		defer close(errChan)
+
+		file, err := os.Create(mw.filePath)
 		if err != nil {
-			errChan <- err
+			errChan <- fmt.Errorf("failed to create file %s: %w", mw.filePath, err)
+			return
 		}
 		defer file.Close()
-		defer close(errChan)
-		w := bufio.NewWriter(file)
+
+		writer := bufio.NewWriter(file)
+		defer writer.Flush()
+
 		for {
 			select {
 			case <-ctx.Done():
-				w.Flush()
 				return
-			case chunk, ok := <-contentChan:
+			case line, ok := <-lines:
 				if !ok {
-					w.Flush()
 					return
 				}
-				_, err := w.WriteString(chunk)
-				if err != nil {
-					errChan <- err
+
+				// Write to console
+				fmt.Println(line)
+
+				// Write to file
+				if _, err := writer.WriteString(line + "\n"); err != nil {
+					errChan <- fmt.Errorf("failed to write to file %s: %w", mw.filePath, err)
+					return
 				}
 			}
 		}
-
 	}()
 
 	return errChan
 }
 
-func main() {
-	fileNames := map[string]string{"file1.txt": "out1.txt", "file2.txt": "out2.txt", "file3.txt": "out3.txt"}
+// Pipeline represents a single file processing pipeline
+type pipeline struct {
+	reader    Reader
+	decoder   Decoder
+	processor Processor
+	writer    Writer
+}
 
-	parser := NewParser()
-	ctx, cancelFunc := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	for inFileName, outFileName := range fileNames {
-		inChan, errChan := parser.getContent(ctx, inFileName)
-		outChan := make(chan string)
-		wg.Add(1)
-		saveErrChan := parser.saveContent(ctx, outChan, outFileName)
-		go func() {
-			outClosed := false
-			for {
-				select {
-				case res, more := <-inChan:
-					if more {
-						fmt.Println(res)
-						outChan <- res + "\n"
-					} else if !outClosed {
-						outClosed = true
-						close(outChan)
-					}
+func newPipeline(reader Reader, decoder Decoder, processor Processor, writer Writer) *pipeline {
+	return &pipeline{
+		reader:    reader,
+		decoder:   decoder,
+		processor: processor,
+		writer:    writer,
+	}
+}
 
-				case err := <-errChan:
-					fmt.Println("ERROR READING", err)
-					cancelFunc()
-					wg.Done()
+func (p *pipeline) execute(ctx context.Context, cancel context.CancelFunc, wg *sync.WaitGroup) error {
+	defer wg.Done()
+
+	lineChan, readErrChan := p.reader.readLines(ctx)
+	processedChan := make(chan string)
+	writeErrChan := p.writer.writeLines(ctx, processedChan)
+
+	// Process lines
+	go func() {
+		defer close(processedChan)
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case line, ok := <-lineChan:
+				if !ok {
 					return
-				case err, more := <-saveErrChan:
-					if !more {
-						wg.Done()
-						return
+				}
+
+				msg, err := p.decoder.decode(line)
+				if err != nil {
+					cancel()
+					return
+				}
+
+				processed, err := p.processor.process(ctx, msg)
+				if err != nil {
+					if err != context.Canceled {
+						cancel()
 					}
-					fmt.Println("ERROR SAVING", err)
-					cancelFunc()
+					return
+				}
+
+				select {
+				case <-ctx.Done():
+					return
+				case processedChan <- processed:
 				}
 			}
+		}
+	}()
 
-		}()
+	// Handle errors
+	for {
+		select {
+		case err, ok := <-readErrChan:
+			if !ok {
+				readErrChan = nil
+			} else if err != nil {
+				cancel()
+				return fmt.Errorf("read error: %w", err)
+			}
+		case err, ok := <-writeErrChan:
+			if !ok {
+				writeErrChan = nil
+			} else if err != nil {
+				cancel()
+				return fmt.Errorf("write error: %w", err)
+			}
+		}
+
+		if readErrChan == nil && writeErrChan == nil {
+			return nil
+		}
 	}
-	wg.Wait()
+}
+
+// PipelineCoordinator implements Coordinator
+type pipelineCoordinator struct {
+	pipelines []pipeline
+}
+
+func newPipelineCoordinator(pipelines []pipeline) Coordinator {
+	return &pipelineCoordinator{pipelines: pipelines}
+}
+
+func (pc *pipelineCoordinator) coordinate(ctx context.Context, cancel context.CancelFunc) error {
+	var wg sync.WaitGroup
+	errChan := make(chan error, len(pc.pipelines))
+
+	for i := range pc.pipelines {
+		wg.Add(1)
+		go func(p pipeline) {
+			if err := p.execute(ctx, cancel, &wg); err != nil {
+				errChan <- err
+			}
+		}(pc.pipelines[i])
+	}
+
+	// Wait for all pipelines to complete
+	go func() {
+		wg.Wait()
+		close(errChan)
+	}()
+
+	// Return first error if any
+	for err := range errChan {
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func main() {
+	// Configuration
+	fileMap := map[string]string{
+		"file1.txt": "out1.txt",
+		"file2.txt": "out2.txt",
+		"file3.txt": "out3.txt",
+	}
+
+	// Build pipelines by composing components
+	pipelines := make([]pipeline, 0, len(fileMap))
+	for inFile, outFile := range fileMap {
+		p := newPipeline(
+			newFileReader(inFile),
+			newJSONDecoder(),
+			newDelayProcessor(5*time.Second),
+			newMultiWriter(outFile),
+		)
+		pipelines = append(pipelines, *p)
+	}
+
+	// Coordinate execution
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	coordinator := newPipelineCoordinator(pipelines)
+	if err := coordinator.coordinate(ctx, cancel); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return
+	}
 }
